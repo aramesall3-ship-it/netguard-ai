@@ -133,7 +133,7 @@ def sweep():
     evaluate_batch(batch)
 
 print(f"NetGuard AI : écoute sur {IFACE or 'interface par défaut'} (Ctrl+C pour arrêter)")
-sniffer = AsyncSniffer(iface=IFACE, prn=on_packet, store=False)
+sniffer = AsyncSniffer(iface=IFACE, prn=on_packet, store=False, filter="tcp")
 sniffer.start()
 try:
     while True:
