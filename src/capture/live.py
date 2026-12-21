@@ -13,7 +13,7 @@ IDLE_TIMEOUT = 5
 MAX_DURATION = 15
 CONF_MIN = 0.80
 
-model = joblib.load("models/lite_xgb.joblib")
+model = joblib.load("models/hybrid_xgb.joblib")
 FEATURES = joblib.load("models/lite_features.joblib")
 le = joblib.load("models/label_encoder.joblib")
 
