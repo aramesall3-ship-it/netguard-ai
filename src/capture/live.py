@@ -5,9 +5,12 @@ import joblib
 import pandas as pd
 from scapy.all import sniff, IP, TCP, UDP
 
-IFACE = sys.argv[1] if len(sys.argv) > 1 else None
-IDLE_TIMEOUT = 5    # secondes sans paquet : le flux est terminé
-MAX_DURATION = 15   # on évalue aussi les flux longs
+ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
+IFACE = ARGS[0] if ARGS else None
+VERBOSE = "-v" in sys.argv   # affiche aussi les flux normaux
+IDLE_TIMEOUT = 5             # secondes sans paquet : flux terminé
+MAX_DURATION = 15            # on évalue aussi les flux longs
+CONF_MIN = 0.80              # confiance minimale pour lever une alerte
 
 model = joblib.load("models/lite_xgb.joblib")
 FEATURES = joblib.load("models/lite_features.joblib")
@@ -20,34 +23,35 @@ db.execute("""CREATE TABLE IF NOT EXISTS alerts (
 db.commit()
 
 flows = {}
+evaluated = 0
+alerts_total = 0
 
-def key_of(pkt):
+def parse(pkt):
     ip = pkt[IP]
     if TCP in pkt:
-        sp, dp, proto = pkt[TCP].sport, pkt[TCP].dport, "TCP"
+        l4, proto = pkt[TCP], "TCP"
     elif UDP in pkt:
-        sp, dp, proto = pkt[UDP].sport, pkt[UDP].dport, "UDP"
+        l4, proto = pkt[UDP], "UDP"
     else:
-        sp, dp, proto = 0, 0, "OTHER"
-    a, b = (ip.src, sp), (ip.dst, dp)
-    # clé identique pour les deux sens
-    return (proto,) + ((a, b) if a <= b else (b, a)), (ip.src, sp)
+        return ip.src, 0, ip.dst, 0, "OTHER", len(ip.payload)
+    # taille = charge utile uniquement (comme CICFlowMeter)
+    return ip.src, l4.sport, ip.dst, l4.dport, proto, len(l4.payload)
 
-def new_flow(first_src, dport, proto, now):
-    return {"start": now, "last": now, "init": first_src, "dport": dport,
-            "proto": proto, "fwd": [], "bwd": [], "times": [],
+def new_flow(src, dst, dport, proto, now):
+    return {"start": now, "last": now, "init": src, "resp": dst,
+            "dport": dport, "proto": proto, "fwd": [], "bwd": [], "times": [],
             "flags": {"F": 0, "S": 0, "R": 0, "P": 0, "A": 0}}
 
 def on_packet(pkt):
     if IP not in pkt:
         return
-    now = time.time()
-    key, src = key_of(pkt)
+    src, sp, dst, dp, proto, size = parse(pkt)
+    a, b = (src, sp), (dst, dp)
+    key = (proto,) + ((a, b) if a <= b else (b, a))
+    now = float(pkt.time)   # heure réelle de capture
     f = flows.get(key)
     if f is None:
-        dport = pkt[TCP].dport if TCP in pkt else (pkt[UDP].dport if UDP in pkt else 0)
-        f = flows[key] = new_flow(src, dport, key[0], now)
-    size = len(pkt)
+        f = flows[key] = new_flow(src, dst, dp, proto, now)
     (f["fwd"] if src == f["init"] else f["bwd"]).append(size)
     f["times"].append(now)
     f["last"] = now
@@ -68,9 +72,8 @@ def features(f):
     tot = sum(f["fwd"]) + sum(f["bwd"])
     t = f["times"]
     iat = (t[-1] - t[0]) / (len(t) - 1) if len(t) > 1 else 0
-    d = dur * 1e6  # CIC-IDS2017 exprime la durée en microsecondes
     row = {
-        "Flow Duration": d,
+        "Flow Duration": dur * 1e6,   # microsecondes, comme CIC-IDS2017
         "Total Fwd Packets": len(f["fwd"]), "Total Backward Packets": len(f["bwd"]),
         "Total Length of Fwd Packets": sum(f["fwd"]), "Total Length of Bwd Packets": sum(f["bwd"]),
         "Fwd Packet Length Max": fmax, "Fwd Packet Length Min": fmin, "Fwd Packet Length Mean": fmean,
@@ -82,33 +85,42 @@ def features(f):
     }
     return pd.DataFrame([row])[FEATURES].astype("float32"), n
 
-def evaluate(key, f):
+def evaluate(f):
+    global evaluated, alerts_total
     if len(f["fwd"]) + len(f["bwd"]) < 2:
         return
     X, n = features(f)
     proba = model.predict_proba(X)[0]
     idx = int(proba.argmax())
-    label = le.classes_[idx]
-    tag = "OK   " if label == "BENIGN" else "ALERTE"
-    print(f"[{tag}] {key[1][0]} -> {key[2][0]}:{f['dport']} {f['proto']} "
-          f"| {label} ({proba[idx]:.0%}) | {n} paquets", flush=True)
-    if label != "BENIGN":
+    label, conf = le.classes_[idx], float(proba[idx])
+    evaluated += 1
+    is_alert = label != "BENIGN" and conf >= CONF_MIN
+    if is_alert:
+        alerts_total += 1
+        print(f"[ALERTE] {f['init']} -> {f['resp']}:{f['dport']} {f['proto']} "
+              f"| {label} ({conf:.0%}) | {n} paquets", flush=True)
         db.execute("INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?)",
-                   (time.strftime("%Y-%m-%d %H:%M:%S"), key[1][0], key[2][0],
-                    f["dport"], f["proto"], label, float(proba[idx]), n))
+                   (time.strftime("%Y-%m-%d %H:%M:%S"), f["init"], f["resp"],
+                    f["dport"], f["proto"], label, conf, n))
         db.commit()
+    elif VERBOSE:
+        print(f"[OK   ] {f['init']} -> {f['resp']}:{f['dport']} {f['proto']} "
+              f"| {label} ({conf:.0%}) | {n} paquets", flush=True)
 
 def sweep():
     now = time.time()
+    before = evaluated
     for key in list(flows):
         f = flows[key]
         if now - f["last"] > IDLE_TIMEOUT:
-            evaluate(key, f)
+            evaluate(f)
             del flows[key]
         elif now - f["start"] > MAX_DURATION:
-            evaluate(key, f)
+            evaluate(f)
             f["start"], f["fwd"], f["bwd"], f["times"] = now, [], [], []
             f["flags"] = {k: 0 for k in f["flags"]}
+    if evaluated > before:
+        print(f"[info] {evaluated} flux analysés, {alerts_total} alertes au total", flush=True)
 
 print(f"NetGuard AI : écoute sur {IFACE or 'interface par défaut'} (Ctrl+C pour arrêter)")
 try:
