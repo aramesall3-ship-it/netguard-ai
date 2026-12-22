@@ -1,3 +1,10 @@
 data/
 netguard.db
 netguard.db
+
+.venv/
+*.db
+*.db.*
+*.bak
+*.pcap
+*.csv
