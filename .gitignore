@@ -15,3 +15,10 @@ netguard.db
 *.bak
 *.pcap
 *.csv
+
+.venv/
+*.db
+*.db.*
+*.bak
+*.pcap
+*.csv
