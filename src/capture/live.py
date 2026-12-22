@@ -24,6 +24,7 @@ db.execute("""CREATE TABLE IF NOT EXISTS alerts (
 db.commit()
 
 flows = {}
+recent_ports = {}   # ip source -> liste (timestamp, port)
 lock = threading.Lock()
 evaluated = 0
 alerts_total = 0
@@ -102,6 +103,13 @@ def evaluate_batch(batch):
         idx = int(p.argmax())
         label, conf = le.classes_[idx], float(p[idx])
         evaluated += 1
+        if label == "PortScan":
+            now = time.time()
+            lst = [(t, pt) for t, pt in recent_ports.get(f["init"], []) if now - t < 10]
+            lst.append((now, f["dport"]))
+            recent_ports[f["init"]] = lst
+            if len({pt for _, pt in lst}) < 15:
+                label = "BENIGN"
         if label != "BENIGN" and conf >= CONF_MIN:
             alerts_total += 1
             print(f"[ALERTE] {f['init']} -> {f['resp']}:{f['dport']} {f['proto']} "
